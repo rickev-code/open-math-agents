@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Further changes for rickev-code: fixed cutoff, filtered proposals and bounded shifts.
+# Revision for PR #317044: deterministic catalogue and iteration schedule.
 """Construct and audit a finite automaton, then check its certificate for fixed polyhexes."""
 
 # Modified from rongou PR #296143, commit 666e0a79762baed78de3f7cb4b370bd3a3a3f7fc.
@@ -43,7 +44,6 @@ import numpy as np
 WIDTH = 26
 OVERLAP = 6
 DOUBLE_COST = 0.35
-BLOCK_BONUS = 0.37
 RUN_COST = 0.14
 EXTRA = 7
 BUDGET = 184000000
@@ -161,6 +161,47 @@ def options(words, ranks, r):
         )
 
 
+def total(a, axis=0):
+    """Fixed binary tree for sums of proposal weights, including odd lengths."""
+    a = np.moveaxis(a, axis, 0)
+    if not len(a):
+        return np.zeros(a.shape[1:], a.dtype)
+    while len(a) > 1:
+        n = len(a) // 2
+        b = a[:2*n:2] + a[1:2*n:2]
+        if len(a) % 2:
+            b = np.concatenate((b, a[-1:]))
+        a = b
+    return a[0]
+
+
+def histogram(keys, data, minlength):
+    """Unbuffered additions in source order for repeated keys."""
+    out = np.zeros(minlength, np.float64)
+    np.add.at(out, keys, data)
+    return out
+
+
+def log_score(x):
+    """A fixed polynomial for ranking only. No library logarithms."""
+    m, e = np.frexp(x)
+    t = (m - 1.) / (m + 1.)
+    u = t * t
+    p = 1. / 35
+    for j in range(33, 0, -2):
+        p = p * u + (1. / j)
+    return e * 0.6931471805599453 + (2. * t) * p
+
+
+def tilts():
+    # Scores use exp(k/200) at a small set of integer k. Set the decimal
+    # context explicitly and round the table to binary64 once.
+    from decimal import Decimal, localcontext
+    with localcontext() as ctx:
+        ctx.prec = 40
+        return np.array([float((Decimal(i)/200).exp()) for i in range(-500, 501)])
+
+
 def train(s, seed, z, iters=80):
     n = s.shape[1]
     right = np.ones(n)
@@ -169,11 +210,11 @@ def train(s, seed, z, iters=80):
         left[0] = right[0] = 0
         right = right[s[0]] + z * right[s[1]]
         right /= right[seed]
-        left = np.bincount(s[0], left, minlength=n) + z * np.bincount(s[1], left, minlength=n)
+        left = histogram(s[0], left, minlength=n) + z * histogram(s[1], left, minlength=n)
         left[0] = 0
         left /= left.max()
     mass = left * right
-    return mass / mass.sum()
+    return mass / total(mass)
 
 
 def gap_count(r):
@@ -233,9 +274,10 @@ def partition_training(src):
             ix = ii[i : i + step]
             v = mass[base[ix, None] + np.arange(num)]
             for g in np.unique(gap[ix]):
-                arr[g] += v[gap[ix] == g].sum(axis=0)
+                arr[g] += total(v[gap[ix] == g])
         weights.append(arr)
-    return masks, np.add.reduceat(mass, base), weights
+    owner = np.repeat(np.arange(len(base)), np.diff(np.append(base,len(mass))))
+    return masks, histogram(owner, mass, len(base)), weights
 
 
 MULTI=3
@@ -301,11 +343,11 @@ def conditioned(w, budget, src=17):
     left_width = w // 2 + overlap // 2
     right_start = left_width - overlap
     right_width = w - right_start
-    left = np.bincount(old % (1 << left_width), freq, minlength=1 << left_width)
-    right = np.bincount(old >> (src - right_width), freq, minlength=1 << right_width)
+    left = histogram(old % (1 << left_width), freq, minlength=1 << left_width)
+    right = histogram(old >> (src - right_width), freq, minlength=1 << right_width)
     # Match the two partial marginals on the shared sites.
-    left_overlap = left.reshape(1 << overlap, -1).sum(axis=1)
-    right_overlap = right.reshape(-1, 1 << overlap).sum(axis=0)
+    left_overlap = total(left.reshape(1 << overlap, -1), 1)
+    right_overlap = total(right.reshape(-1, 1 << overlap))
     overlap_mass = np.sqrt(left_overlap * right_overlap)
     middle = (masks >> right_start) % (1 << overlap)
     score = left[masks % (1 << left_width)] * right[masks >> right_start]
@@ -315,22 +357,25 @@ def conditioned(w, budget, src=17):
     # ends were marginalized separately above, despite being close.
     def ends(m,width):
         return (m & 255) + ((m >> (width - 8)) << 8)
-    pair = np.bincount(ends(old,src),freq,minlength=65536).reshape(256,256)
-    independent = np.outer(pair.sum(axis=1),pair.sum(axis=0))
-    factor = np.power(np.maximum(pair/np.maximum(independent,1e-75),1e-32),1.0)
+    pair = histogram(ends(old,src),freq,minlength=65536).reshape(256,256)
+    independent = np.outer(total(pair, 1), total(pair))
+    factor = np.maximum(pair/np.maximum(independent,1e-75),1e-32)
     score *= factor.ravel()[ends(masks,w)]
     families = []
     orders = []
     inverse = []
     profiles = []
+    exp_table = tilts()
     for r in range(int(runs.max()) + 1):
         if r < len(trained):
             ps = partitions(r)
             empirical = trained[r]
-            global_w = empirical.sum(axis=0)
+            global_w = total(empirical)
         else:
             d = {}
-            for i in np.argsort(-global_w)[:350]:
+            # Equal weights straddle this cutoff. Break ties by the existing
+            # family index, including when several extensions are identical.
+            for i in np.argsort(-global_w, kind="stable")[:350]:
                 p = ps[i]
                 for k, v in enumerate(p):
                     for j in (r, v):
@@ -347,12 +392,11 @@ def conditioned(w, budget, src=17):
         # A singleton block cannot lose its only run. Favor partitions
         # with more blocks at fixed run count before sorting the proposals.
         blocks = np.array([max(p, default=0) for p in ps])
-        tilt = np.exp(BLOCK_BONUS * (blocks - r * 0.5))
+        tilt = exp_table[500 + 37 * (2 * blocks - r)]
         if r>=2:
-            singles=np.array([sum(p.count(b)==1 for b in set(p)) for p in ps])
             close=np.array([int(p[0]==p[-1]) for p in ps])
             pairs=np.array([sum(a==b for a,b in zip(p,p[1:])) for p in ps])
-            tilt*=np.exp((0.0)*singles+(-0.2)*close+(0.1)*pairs)
+            tilt *= exp_table[500 - 40 * close + 20 * pairs]
         order = np.empty(empirical.shape, np.int32)
         cost = np.empty(empirical.shape)
         # Extrapolate unseen gap classes using a local odds factor, shrunk
@@ -360,16 +404,16 @@ def conditioned(w, budget, src=17):
         same = np.array([[p[j] == p[j + 1] for p in ps] for j in range(r - 1)], bool)
         if r >= 2 and len(empirical) > 1:
             g = np.arange(len(empirical))
-            tight = np.array([(empirical[(g >> j) & 1 != 0].sum(axis=0)) for j in range(r - 1)])
+            tight = np.array([total(empirical[(g >> j) & 1 != 0]) for j in range(r - 1)])
             # Conditional probability of a one-site gap given whether its ends agree.
             prob = np.empty((r - 1, 2))
             for j in range(r - 1):
                 for eq in (0, 1):
                     keep = same[j] == eq
-                    prob[j, eq] = np.clip(tight[j, keep].sum() / global_w[keep].sum(), 0.04, 0.96)
+                    prob[j, eq] = np.clip(total(tight[j, keep]) / total(global_w[keep]), 0.04, 0.96)
         width = 1 << max(0, r - 1)
         pooled = (
-            empirical.reshape(-1, width, num).sum(axis=0) if len(empirical) >= width else empirical
+            total(empirical.reshape(-1, width, num)) if len(empirical) >= width else empirical
         )
         for group, data in enumerate(empirical):
             model = global_w.copy()
@@ -377,20 +421,20 @@ def conditioned(w, budget, src=17):
                 for j in range(r - 1):
                     t = prob[j, same[j].astype(int)]
                     model *= t if (group >> j) & 1 else 1 - t
-            model /= model.sum()
+            model /= total(model)
             broad = pooled[group % width]
-            if broad.sum() > 0:
-                model = 0.60 * (broad / broad.sum()) + 0.40 * model
-            if data.sum() > 0:
-                model = 0.96 * (data / data.sum()) + 0.040000000000000036 * model
-            if r>=2 and len(empirical)>1 and 0.045:
-                bits=np.array([(group>>j)&1 for j in range(r-1)],float)
-                model *= np.exp((0.045)*(bits@same))
+            if total(broad) > 0:
+                model = 0.60 * (broad / total(broad)) + 0.40 * model
+            if total(data) > 0:
+                model = 0.96 * (data / total(data)) + 0.040000000000000036 * model
+            if r >= 2 and len(empirical) > 1:
+                bits = np.array([(group>>j)&1 for j in range(r-1)], np.int32)
+                model *= exp_table[500 + 9 * (bits @ same)]
             model *= tilt
-            model /= model.sum()
+            model /= total(model)
             o = np.argsort(-model, kind="stable")
             order[group] = np.r_[sing, o[o != sing]]
-            cost[group] = -np.log(np.maximum(model[order[group]], 1e-75))
+            cost[group] = -log_score(np.maximum(model[order[group]], 1e-75))
         inv = np.empty_like(order)
         np.put_along_axis(inv, order, np.broadcast_to(np.arange(num), order.shape), axis=1)
         orders.append(order)
@@ -402,7 +446,7 @@ def conditioned(w, budget, src=17):
     # Either endpoint of a double run can be forgotten without dropping
     # a block. Spend fewer slots on masks that have this flexibility.
     doubles = np.bitwise_count(masks & (masks >> 1))
-    ls = np.log(np.maximum(score, 1e-75))
+    ls = log_score(np.maximum(score, 1e-75))
     ls -= RUN_COST * runs.astype(np.float64)
     ls -= DOUBLE_COST * doubles.astype(np.float64)
     groups = []
@@ -844,6 +888,25 @@ def make_graph(cat, w, existing=None, value=None, require_exact=False):
 # SPDX-License-Identifier: Apache-2.0
 # Proposal arithmetic only. Occupation reads may refer to weights already
 # updated on this sweep. The checker uses only the completed positive vector.
+# Positive binary32 multipliers from the calibrated proposal. Sweeps
+# 0..52 use FIRST, 53..148 use LATE and the last value is then held.
+FIRST = 1045009190
+LATE = (
+    1045007118, 1045005220, 1045003500, 1045001946, 1045000543, 1044999278, 1044998138, 1044997113,
+    1044996192, 1044995365, 1044994621, 1044993955, 1044993358, 1044992822, 1044992343, 1044991915,
+    1044991532, 1044991190, 1044990886, 1044990614, 1044990372, 1044990158, 1044989967, 1044989798,
+    1044989648, 1044989515, 1044989398, 1044989295, 1044989205, 1044989125, 1044989056, 1044988995,
+    1044988942, 1044988896, 1044988857, 1044988822, 1044988793, 1044988768, 1044988747, 1044988730,
+    1044988715, 1044988703, 1044988692, 1044988684, 1044988678, 1044988673, 1044988670, 1044988667,
+    1044988666, 1044988665, 1044988665, 1044988666, 1044988667, 1044988668, 1044988670, 1044988672,
+    1044988674, 1044988676, 1044988679, 1044988681, 1044988683, 1044988686, 1044988688, 1044988691,
+    1044988693, 1044988695, 1044988697, 1044988699, 1044988701, 1044988703, 1044988705, 1044988707,
+    1044988709, 1044988710, 1044988711, 1044988713, 1044988714, 1044988715, 1044988716, 1044988717,
+    1044988718, 1044988719, 1044988719, 1044988720, 1044988721, 1044988721, 1044988722, 1044988722,
+    1044988723, 1044988723, 1044988724, 1044988724, 1044988724, 1044988724, 1044988724, 1044988725,
+)
+
+
 def iterate(s, seed, cuts, iters, tail, initial=None):
     n=s.shape[1]
     if initial is None:
@@ -859,7 +922,7 @@ def iterate(s, seed, cuts, iters, tail, initial=None):
             data=ranks[sl].astype(np.uint32)
             x[sl]=((data<<13)+(84<<23)).view(np.float32)
     x[0]=0
-    z=1./5.08
+    schedule = np.array([FIRST]*53 + list(LATE) + [LATE[-1]]*11, np.uint32).view(np.float32)
     groups=[]
     for a,b in pairwise(cuts):
         i=int(a)
@@ -871,8 +934,7 @@ def iterate(s, seed, cuts, iters, tail, initial=None):
     first = np.empty(65536,np.float32)
     second = np.empty_like(first)
     for k in range(iters):
-        old=float(x[seed])
-        v=np.float32(z)
+        v = schedule[k]
         for sl,part in groups:
             count = sl.stop-sl.start
             d,y = first[:count],second[:count]
@@ -880,9 +942,6 @@ def iterate(s, seed, cuts, iters, tail, initial=None):
             d *= v
             x.take(s.e.fast(part),out=y,mode="clip")
             np.add(d,y,out=x[sl])
-        if k>=52 and k<iters-12:
-            ratio=float(x[seed])/old
-            z*=max(.999,min(1.001,ratio**(-.09)))
         if k%16==15 or k==iters-1:
             _,e=math.frexp(float(x[seed]))
             x*=math.ldexp(1.,-e)

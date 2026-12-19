@@ -64,9 +64,28 @@ This observation guides allocation. For a mask with at most seven runs the order
 
 The two ends of the window are close on the cylinder. To allocate slots in the proposed graph we adjust the score for a block present at both ends of a run list. We also adjust the score for equal labels on consecutive runs, with a separate correction when the gap is short. Other changes in conditioned() include the mixture of the smaller training distribution and its extrapolation and the relative weight of the partition costs. These choices only affect which proposed graph is tested. The validity of each arc and of the lower inequality at each nonzero state is checked after selection.
 
+## Reproducing the proposal
+
+The extrapolation to a larger number of runs keeps a list of 350 parent partitions. In particular the cutoff for constructing the eleven-run family splits a group of seven equal weights. An unstable sort can retain different parents and thus change the graph. The sort in conditioned() now breaks ties by increasing index in the previous family. The singletons-first ordering and the later pair adjustment also use stable sorts. The sequence of family indices is defined by the original partition enumeration and the insertion order of its extensions.
+
+For repeatability the training sums in total() combine adjacent pairs and carry an unpaired final entry to the next level. Repeated histogram keys receive unbuffered additions in input order. The proposal uses binary64 with ordinary round-to-nearest arithmetic. Its tilt factors use a table of decimal exponentials at integer multiples of $1/200$, computed at precision 40 and converted to binary64. For scoring a positive $x=m2^e$ with $1/2\le m<1$, put $t=(m-1)/(m+1)$. The function log_score() uses
+
+$$e\cdot 0.6931471805599453 + 2t\sum_{j=0}^{17}\frac{(t^2)^j}{2j+1}.$$
+
+This polynomial, the rank scores and the sweep multipliers only select the proposal. Their accuracy plays no role in the exact certificate. There is no processor dispatch override in the submitted code.
+
+For comparison, the reference run has 183,999,996 live states. The SHA-256 digests of the decoded graph and of the final binary32 vector on a little-endian machine are respectively
+
+~~~
+03ed4462f3ada3908f329c4470e61114544e18c49847720f903ebac3c71d1a2c
+cc177294c5e50b7e91933a529c43f8406b53bfdd6c3294d1f4538f34e8b70d3a
+~~~
+
+These are diagnostics. Every proposed graph and vector must pass all checks in the program, including the exact row test below.
+
 ## Reusing weights inside a sweep
 
-The proposed graph and the vector use an in-place numerical iteration in increasing blocks of at most 65,536 states. A block reads the previous values of its occupied successors in that block or in later blocks. It reads the updated values in earlier blocks. Vacancy successors are always taken from earlier bands. The vector for the second graph starts from the 16-bit ordering scores obtained on the first graph. The original bit scale is restored in descending chunks, so the two views of the work array need no extra allocation. No accuracy property of this initialization is needed. The trial multiplier for occupied successors starts at $1/5.08$. Late in the iteration the ratio of successive values at the seed, measured before any common power-of-two normalization, adjusts the multiplier. It is held constant over the final sweeps. This reduces the extra storage needed for partial results. The fixed number of sweeps is a search parameter. No convergence or error estimate on the search is required. The exact test below uses every row of the finished array and the original rational endpoint.
+The proposed graph and the vector use an in-place numerical iteration in increasing blocks of at most 65,536 states. A block reads the previous values of its occupied successors in that block or in later blocks. It reads the updated values in earlier blocks. Vacancy successors are always taken from earlier bands. The vector for the second graph starts from the 16-bit ordering scores obtained on the first graph. The original bit scale is restored in descending chunks, so the two views of the work array need no extra allocation. No accuracy property of this initialization is needed. The trial multiplier for occupied successors is specified by its binary32 bits. With zero-based sweep indices, sweeps 0 through 52 use FIRST, the binary32 rounding of $1/5.08$. Sweeps 53 through 148 use the 96 entries of LATE, and 149 through 159 repeat the last entry. The 51 preliminary sweeps also use FIRST. These are fixed proposal parameters recorded from the seed-ratio iteration with stable sorting. Each block performs a separate multiplication and addition. The common rescaling uses a power of two. The fixed number of sweeps is a search parameter. No convergence or error estimate on the search is required. The exact test below uses every row of the finished array and the original rational endpoint.
 
 
 When the exact next state is outside the chosen subgraph, the proposal also tries equivalent representations with the same sets of future contacts. It gives these priority over other substitutions. The proof uses only the independently audited promises of the resulting arcs.
