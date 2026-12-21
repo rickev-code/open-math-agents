@@ -1424,6 +1424,12 @@ def bridge_push(Q,op,L,R,factor,p,q):
         else:
           np.multiply(u,factor[j],out=d)
         continue
+    # Tile the elementwise update to bound temporary storage.
+    if fl is None and fr is None and factor[j]!=1 and u.size>32768:
+      step = max(1,32768//(u.size//len(u)))
+      for t in range(0,len(u),step):
+        d[t:t+step] += factor[j]*u[t:t+step]
+      continue
     x = u if factor[j]==1.0 else u*factor[j]
     if fl is None and fr is not None:
       bridge_axis(d.swapaxes(0,1),x.swapaxes(0,1),fr)
@@ -1538,7 +1544,7 @@ def unroll(Q,A,X,Y,b,c,m,k,L,R,extra):
       p,q = x.shape
       r,d = y.shape
       batch = max(1,min(2048,32000//max(q*d,q*r,p*d)))
-      cols = np.arange(d,dtype=np.int32) if jdx is None else jdx
+      cols = np.arange(d,dtype=np.intp) if jdx is None else jdx.astype(np.intp)
       require(p*r<=36 and dst.size<2**31 and dst.T.flags.c_contiguous,"flatten")
       require(src.min()>=0 and src.max()<A[s].shape[1],"source")
       require(starts.min()>=0 and int(starts.max())+int(cols.max())<dst.shape[1],"destination")
@@ -1682,8 +1688,12 @@ def lift_block(Q):
   for h,v in Q.items():
     z = np.empty(v.shape,np.float32)
     with np.errstate(under="ignore"):
-      np.multiply(v,LIFT,out=z,dtype=np.float64)
-    np.maximum(z,BASE,out=z)
+      # Apply the same conversion and floor to disjoint column blocks.
+      step = max(2048,65536//v.shape[0])
+      for start in range(0,v.shape[1],step):
+        part = slice(start,start+step)
+        np.multiply(v[:,part],LIFT,out=z[:,part],dtype=np.float64)
+        np.maximum(z[:,part],BASE,out=z[:,part])
     Q[h] = z
 
 
