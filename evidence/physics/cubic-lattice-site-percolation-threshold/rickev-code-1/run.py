@@ -80,39 +80,71 @@ class Transfer:
         val=np.rint(v[None,:]*(self.ex*(2.**62/C))[:,None]).astype(np.int64)
         out=(coeff@val)*(C/2.**62)
         return out[16-counts]
-    def apply(self,X,batch=8):
-        # C is a power of two or one. Calls use finite, moderate arrays.
+    def apply(self,X,batch=4):
         C=1.
         largest=max(np.max(X),-np.min(X))
         assert np.isfinite(largest) and largest<=128
         while C<largest:C*=2.
         self.last_error=C*self.error
-        w=(self.w*(2.**62/C))[:,None]
+        ps,source,gathers=fast_order(self)
+        w=(self.w[ps]*(2.**62/C))[:,None]
         for col in range(0,X.shape[1],batch):
             target=X[:,col:col+batch]
             b=target.shape[1]
             src=np.ascontiguousarray(target)
-            z=np.take(src,self.source,axis=0,mode='clip')
+            z=np.take(src,source,axis=0,mode='clip')
             z*=w
-            # Spacing one throughout this binade. The 65536 offset
-            # words in each answer sum to zero modulo 2^64.
+            # One unit of spacing: the same integer rounding as in the unfused transform.
             z+=1.5*2.**52
             v=z.view(np.uint64)
             del z
+            # The subset coordinate is now outermost within each ring.
             for a,h,n in self.rings:
                 r=1
                 while r<n:
-                    temp=v[a:h].reshape(-1,2,r*b)
+                    temp=v[a:h].reshape(r,2,-1)
                     temp[:,1,:]-=temp[:,0,:]
                     r*=2
             del temp
-            u=np.add.reduceat(np.take(v,self.order,axis=0,mode='clip'),self.start,axis=0,dtype=np.uint64)
-            del v
+            u=np.empty((N,b),np.uint64)
+            # Separate disjoint groups by length, a power of two.
+            for out,sub,c in gathers:
+                y=np.take(v,sub,axis=0,mode="clip")
+                while c>1:
+                    a=y.reshape(2,-1)
+                    a[0]+=a[1]
+                    y=a[0]
+                    c//=2
+                u[out]=y.reshape(-1,b)
+
+            del v,y
             for i in range(16):
                 t=u.reshape(-1,2,(1<<i)*b)
                 t[:,1,:]+=t[:,0,:]
             target[:]=u[::-1].view(np.int64)*(C/2.**62)
         return X
+
+_layout=None
+def fast_order(T):
+    # All transfers in this run have exactly one common geometric plan.
+    global _layout
+    if _layout is not None:
+        assert _layout[0] is T.order
+        return _layout[1]
+    ps=np.arange(len(T.source))
+    for a,h,n in T.rings:
+        ps[a:h]=ps[a:h].reshape(-1,n).T.ravel()
+    cnt=np.diff(np.r_[T.start,len(T.source)])
+    inv=np.empty_like(ps)
+    inv[ps]=np.arange(len(ps))
+    gathers=[]
+    for c in np.unique(cnt):
+        assert c & (c-1)==0
+        out=np.flatnonzero(cnt==c)
+        ids=inv[T.order[T.start[out,None]+np.arange(c)]]
+        gathers.append((out,ids.T.ravel(),c))
+    _layout=(T.order,(ps,T.source[ps],gathers))
+    return _layout[1]
 
 def geometry():
     sq=np.arange(16).reshape(4,4)
@@ -600,11 +632,12 @@ class Cross:
                     t[:]=index[t]
                     assert np.bincount(t).max()<4096
                 del index
+                both=[t.astype(np.intp) for t in both]
                 for j,y in enumerate(x):
                     p,tone=ps[j],tones[j]
                     opened=(p*Fraction(5,6) if pts[i]%4==3 else p) if tone==2 else (p*Fraction(10,11) if tone and (pts[i]//4)%4==3 else p)
                     x[j]=np.bincount(both[0],weights=y*float(1-p),minlength=len(live))+np.bincount(both[1],weights=y*float(opened),minlength=len(live))
-                del y
+                del y,both
                 if step%4==3:log('perp',step+1,end[-1],len(live))
             cur,start=nxt,end
         if perp is not None:
@@ -1150,8 +1183,8 @@ def preload():
                 if key in subset:todo.append(((p,q,tone),(g,h)))
         q=p
     assert len(set(i for i,_ in todo))==len(todo)
-    for i in range(0,len(todo),2):
-        section=todo[i:i+2]
+    for i in range(0,len(todo),3):
+        section=todo[i:i+3]
         ps=[k[0] for k,v in section for _ in v]
         tones=[k[2] for k,v in section for _ in v]
         funcs=[x for _,v in section for x in v]
